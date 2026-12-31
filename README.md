@@ -2,13 +2,15 @@
 
 **Core Java 17 · Maven · Zero external runtime dependencies**
 
-MiniLogger is a small Java logging library built from scratch. Its first three components decide whether a message should be logged, capture the event and format it into a single line.
+MiniLogger is a Java logging library built from scratch. The goal is to keep the same logging calls whether an application writes to the console, rotates log files or sends events to a background worker.
+
+**Available today** · Severity filtering, timestamped event records and single-line formatting. The following line comes from the runnable formatter demo.
 
 ```text
 2026-12-31 17:57:25.986 [main] ERROR PaymentService - Payment failed
 ```
 
-[Run the demo](#run-the-demo) · [Explore the code](#how-it-works) · [Four-day roadmap](#four-day-roadmap)
+[Run the demo](#run-the-demo) · [Explore the code](#how-it-works) · [Roadmap](#five-day-roadmap) · [Architecture](#target-architecture) · [Configuration](#planned-configuration) · [Testing](#testing-and-performance)
 
 ## Run the demo
 
@@ -64,30 +66,130 @@ threshold.allows(LogLevel.ERROR);   // true
 
 Two more runnable examples isolate the individual steps. Replace `LogFormatterDemo` in the command above with [LogLevelDemo](src/test/java/com/shivam/minilogger/LogLevelDemo.java) to see how `OFF` behaves or [LogEventDemo](src/test/java/com/shivam/minilogger/LogEventDemo.java) to inspect the captured fields.
 
-## Four-day roadmap
+## Five-day roadmap
 
-The following milestones are planned. The current demos call the three core components directly.
+Checked items are present in this repository. Open items describe the planned implementation.
 
-| Day | Build | Verification |
-|---|---|---|
-| 1 | Add `Logger`, an `Appender` interface and a synchronous `ConsoleAppender`. | At `INFO`, verify that a debug message is skipped and an error appears once. |
-| 2 | Add a `FileAppender` with UTF-8 output and resource cleanup. Support console and file output together. | Write two events, restart the demo and confirm that the next event preserves both earlier lines. |
-| 3 | Add `LoggerFactory` with per-class caching, configurable thresholds, `{}` placeholders and exception formatting. | Verify logger reuse, parameter substitution and stack traces. |
-| 4 | Add JUnit tests, package the library and use it in a separate Java application. | Run `mvn clean package` and log a message from the sample application using the resulting JAR. |
+### Day 1 · Synchronous logging core
+
+- [x] Define `DEBUG`, `INFO`, `WARN`, `ERROR` and `OFF` with numeric severity levels.
+- [x] Capture the timestamp, level, logger name, calling thread, message and optional exception in a Java record.
+- [x] Format events with `DateTimeFormatter` and a per-call `StringBuilder`.
+- [ ] Connect these components through `Logger.debug()`, `info()`, `warn()` and `error()`. Check the threshold before building an event.
+
+### Day 2 · Appenders and file rotation
+
+- [ ] Define an `Appender` interface so output destinations can change independently of the logger.
+- [ ] Send formatted lines to `ConsoleAppender`, `FileAppender` or both.
+- [ ] Use Java NIO to create missing directories, append UTF-8 text, flush buffered data and close file resources.
+- [ ] Rotate files by size and enforce a configurable backup limit.
+
+With three backups, rotation removes the oldest backup, shifts the remaining files up one position and renames `application.log` to `application-1.log`. The next line goes into a fresh `application.log`. The directory holds one active file and at most three backups.
+
+### Day 3 · Logger factory, configuration and messages
+
+- [ ] Use `LoggerFactory.getLogger(Class<?>)` to obtain a named logger. Cache instances in a `ConcurrentHashMap` so repeat lookups reuse the same logger.
+- [ ] Load the minimum level, output destinations, rotation limits and async settings through `LoggerConfig` and Java properties.
+- [ ] Use `MessageFormatter` to replace `{}` placeholders in argument order. Skip substitution for filtered messages.
+- [ ] Support `error(message, throwable)` and include the exception type, message and stack trace in the output.
+
+### Day 4 · Asynchronous logging and shutdown
+
+- [ ] Add an optional `AsyncAppender` shared by all loggers. Use one bounded `BlockingQueue<LogEvent>` and one consumer managed by an `ExecutorService`.
+- [ ] Capture the original timestamp and thread name on the producer thread. Keep writes and file rotation thread-safe in both modes.
+- [ ] Apply backpressure with `queue.put(event)`. When the queue fills, the caller waits for space. A slow destination can therefore slow the application even in async mode.
+- [ ] Provide explicit shutdown and a JVM shutdown hook. Stop accepting new events, drain accepted events, flush and close appenders, then terminate the executor.
+
+### Day 5 · Tests, benchmarks and distribution
+
+- [ ] Write JUnit 5 tests for core behavior, concurrent logging, a full queue, rotation and shutdown.
+- [ ] Compare synchronous and asynchronous logging with the same workload and output settings.
+- [ ] Package the JAR, install it locally and verify it from a separate Java application.
+- [ ] Document measured results, usage examples and design trade-offs for an interview walkthrough.
+
+## Target architecture
+
+The diagram shows the planned end-to-end flow. The current demos exercise the filter, event and formatter directly.
+
+```mermaid
+flowchart TD
+    A[LoggerFactory] --> B[Logger]
+    C[LoggerConfig] --> B
+    B --> D{Level allowed?}
+    D -->|No| E[Skip message]
+    D -->|Yes| F[MessageFormatter]
+    F --> G[LogEvent]
+    G -->|Synchronous| H[LogFormatter]
+    G -->|Asynchronous| I[AsyncAppender]
+    I --> J[Shared bounded queue]
+    J --> K[Single worker]
+    K --> H
+    H --> L[ConsoleAppender]
+    H --> M[FileAppender]
+```
+
+`MessageFormatter` builds the message body, such as `Processing order 42`. `LogFormatter` adds the timestamp, thread, severity and logger name. Keeping these steps separate lets the same event go to multiple destinations.
 
 ### Planned API
+
+This example shows the intended API once the logger and factory are in place. To run the current version, use the [formatter demo](#run-the-demo).
 
 ```java
 Logger log = LoggerFactory.getLogger(PaymentService.class);
 
 log.debug("Starting payment processing");
-log.info("Processing order {}", orderId);
+log.info("Processing order {}", 42);
 log.warn("Payment gateway is slow");
-log.error("Payment failed", exception);
+log.error("Payment failed", new IllegalStateException("Gateway unavailable"));
 ```
 
-**Stretch goals** · Size-based file rotation and an optional asynchronous appender with a bounded queue, a documented queue-full policy and graceful shutdown.
+## Planned configuration
+
+Example `minilogger.properties` for the configuration loader planned on Day 3.
+
+```properties
+level=INFO
+console.enabled=true
+file.enabled=true
+file.path=logs/application.log
+file.maxSize=5242880
+file.maxBackups=3
+async.enabled=true
+queue.capacity=1000
+```
+
+With these settings, the debug message above is skipped. Both destinations receive the other three events. The file rotates at 5 MiB and the queue holds up to 1,000 events. Set `async.enabled=false` to write on the calling thread.
+
+## Testing and performance
+
+The three current demos are executable examples. The automated suite will check the following behavior.
+
+| Test | Expected result |
+|---|---|
+| Filtering and validation | Every level pair matches the severity table. Invalid events fail before output. |
+| Message and exception formatting | Arguments appear in order and the exception stack trace follows the message. |
+| Factory and concurrency | Concurrent requests for the same class reuse one logger. Each accepted test ID appears once per destination. |
+| Queue saturation | Pause the consumer and fill a small queue. The next producer waits until a slot opens. |
+| Rotation | A small size limit triggers rollover and the backup count stays within the configured limit. |
+| Shutdown | Queued records reach the output before resources close and the worker exits. |
+
+For the benchmark, hold the message count, producer count, destination and hardware constant. Record caller latency, total time including queue drain, and lines written per second. Check the output count before comparing modes.
 
 ## Packaging
 
-The [Maven build](pom.xml) targets Java 17 and produces `target/minilogger-1.0.0-SNAPSHOT.jar`. JUnit Jupiter is scoped to tests. The demo classes live under `src/test/java` and stay out of the library JAR.
+The [Maven build](pom.xml) targets Java 17. JUnit Jupiter is scoped to tests. Demo classes under `src/test/java` stay out of the library JAR.
+
+```bash
+mvn clean package
+mvn install
+```
+
+The first command builds `target/minilogger-1.0.0-SNAPSHOT.jar`. The second installs the artifact in the local Maven repository. A separate project on the same machine can then reference it with these coordinates.
+
+```xml
+<dependency>
+    <groupId>com.shivam</groupId>
+    <artifactId>minilogger</artifactId>
+    <version>1.0.0-SNAPSHOT</version>
+</dependency>
+```
